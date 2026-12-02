@@ -22,3 +22,8 @@ jobs:
       - run: python -m app.gh              # diff-hunk parser + signature guard
       - run: python -m tests.test_config   # settings / allowlist / exclude / guards
       - run: python -c "import app.main"   # import-time wiring / syntax
+      # Production sets SENTRY_DSN, which runs sentry_sdk.init at import; a
+      # breaking sentry-sdk release crashed the container before this check.
+      - run: python -c "import app.main"
+        env:
+          SENTRY_DSN: https://public@o0.ingest.sentry.io/0
