@@ -19,10 +19,12 @@ class Settings(BaseSettings):
     #    genai_api_key empty and set gcp_project.
     genai_api_key: str = ""
     gcp_project: str = ""
-    vertex_location: str = "us-central1"
-    model: str = "gemini-2.5-flash"
+    vertex_location: str = "global"     # Gemini 3.x only exists in "global"
+    model: str = "gemini-3.8-flash"
     thinking_budget: int = 2048         # 0 disables thinking (cheapest)
-    request_timeout: int = 120          # seconds per model call
+    # 3.8-flash takes ~25-100s on a full PR and has gone past 150s; the review
+    # runs in a background thread, so a generous ceiling costs nothing.
+    request_timeout: int = 300          # seconds per model call
 
     # One org-wide review prompt. Edit prompt.md in this repo and redeploy.
     prompt_file: str = "prompt.md"
