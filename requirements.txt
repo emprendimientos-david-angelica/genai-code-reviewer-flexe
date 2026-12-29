@@ -1,6 +1,7 @@
 fastapi>=0.115
 uvicorn[standard]>=0.32
 PyGithub>=2.5
+requests>=2.32
 anthropic>=2.25,<3
 pydantic>=2.9
 pydantic-settings>=2.6

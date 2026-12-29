@@ -18,7 +18,7 @@ log = logging.getLogger("ai-pr-reviewer")
 for _w in settings.check():
     log.warning(_w)
 
-from . import gh, review  # noqa: E402  (after settings.check on purpose)
+from . import gh, repo, review  # noqa: E402  (after settings.check on purpose)
 
 if settings.sentry_dsn:
     sentry_sdk.init(
@@ -101,15 +101,31 @@ async def webhook(
     return Response(status_code=202)
 
 
-def _collect_files(pr) -> list[dict]:
-    files = []
-    for f in pr.get_files()[: settings.max_files]:
-        if any(fnmatch(f.filename, p) for p in settings.exclude_list):
+def _collect_files(pr) -> tuple[list[dict], list[str]]:
+    """The files to review, and a note for each one the model won't see whole."""
+    files: list[dict] = []
+    skipped: list[str] = []
+    room = settings.max_total_patch_chars
+    for f in pr.get_files():
+        # The leading "/" lets "**/x" match at the root too.
+        if any(fnmatch(f.filename, p) or fnmatch("/" + f.filename, p) for p in settings.exclude_list):
             continue
-        files.append(
-            {"filename": f.filename, "status": f.status, "patch": getattr(f, "patch", None)}
-        )
-    return files
+        patch = getattr(f, "patch", None)
+        if not patch and not getattr(f, "changes", 0):
+            continue  # binary, or renamed as is
+        limit = min(settings.max_patch_chars, room)
+        if len(files) >= settings.max_files or limit <= 0:
+            skipped.append(f"- `{f.filename}`: no entró, el PR es muy grande")
+            continue
+        if not patch:
+            skipped.append(f"- `{f.filename}`: GitHub no entregó el diff")
+        elif len(patch) > limit:
+            # Cut at a line end: half a line would read as a bug.
+            patch = patch[:limit].rpartition("\n")[0]
+            skipped.append(f"- `{f.filename}`: diff cortado, se vio la primera parte")
+        room -= len(patch or "")
+        files.append({"filename": f.filename, "status": f.status, "patch": patch})
+    return files, skipped
 
 
 def _run(
@@ -152,22 +168,25 @@ def _run(
                 )
                 return
 
-        files = _collect_files(pr)
+        files, skipped = _collect_files(pr)
         if not files:
             log.info("no reviewable files for %s#%s", repo_full, pr_number)
             return
 
-        prior = [
-            {"path": c.path, "title": c.body[:160]}
-            for c in pr.get_review_comments()
-            if c.user and c.user.login == me and not c.in_reply_to_id
-        ]
+        repository = pr.base.repo
+        prior = gh.prior_findings(client, repo_full, pr_number, me)
+        snapshot = repo.load(repository, fetched_sha)
         result = review.run_review(
-            settings.prompt, settings.model, settings.effort, files, prior
+            settings.prompt, settings.model, settings.effort, files, prior,
+            snapshot=snapshot,
+            rules=gh.repo_rules(repository, pr.base.ref, settings.max_rules_chars),
+            skipped=skipped,
         )
-        resolved = review.check_resolved(
-            prior[-settings.resolved_recheck_limit :], settings.model, files
-        )
+        if snapshot is None:
+            skipped.insert(0, "- No se pudo leer el repositorio: solo se revisó el diff")
+        result.findings.sort(key=lambda f: _SEV_ORDER.index(f.severity.value))
+        if (extra := len(result.findings) - settings.max_findings) > 0:
+            skipped.append(f"- {extra} hallazgos de menor severidad no se publicaron")
 
         valid = {f["filename"]: gh.commentable_lines(f["patch"]) for f in files}
         inline: list[dict] = []
@@ -186,7 +205,7 @@ def _run(
             else:
                 spilled.append(f"- `{fnd.path}:{fnd.line}` — {block}")
 
-        # The model can take a while (two sequential calls). If new commits landed
+        # The model can take a while (it looks things up in the repo). If new commits landed
         # on the PR meanwhile, our line numbers no longer match GitHub's current
         # diff and create_review would 422 on the *whole* batch — bail instead of
         # losing every finding. The next push (or /genai-review) reviews fresh.
@@ -199,13 +218,13 @@ def _run(
             return
 
         pr.create_review(
-            body=_summary_md(result, resolved, spilled),
+            body=_summary_md(result, prior, spilled, skipped),
             event="COMMENT",
             comments=inline,
         )
         log.info(
-            "reviewed %s#%s: %d inline, %d spilled, %d rechecked",
-            repo_full, pr_number, len(inline), len(spilled), len(resolved),
+            "reviewed %s#%s: %d inline, %d spilled, %d prior, %d not fully seen",
+            repo_full, pr_number, len(inline), len(spilled), len(prior), len(skipped),
         )
     except Exception as exc:  # noqa: BLE001 - background task, log and move on
         reason = review.failure_reason(exc)
@@ -231,7 +250,7 @@ def _post_failure(pr, reason: str) -> None:
             body=(
                 f"## ⚠️ No se pudo revisar este PR\n\nMotivo: {reason}. "
                 "**Este PR no fue revisado.**\n\n"
-                f"_Para reintentar: comentá `{settings.review_command}` en el PR._"
+                f"_Para reintentar: comenta `{settings.review_command}` en el PR._"
             ),
             event="COMMENT",
         )
@@ -239,10 +258,29 @@ def _post_failure(pr, reason: str) -> None:
         log.exception("could not post the failure notice")
 
 
-def _summary_md(result: review.ReviewOutput, resolved, spilled: list[str]) -> str:
+def _summary_md(
+    result: review.ReviewOutput, prior: list[dict], spilled: list[str], skipped: list[str]
+) -> str:
     by_sev: dict[str, int] = {}
     for f in result.findings:
         by_sev[f.severity.value] = by_sev.get(f.severity.value, 0) + 1
+
+    status = {p.id: p for p in result.prior}
+    fixed, justified, pending, decide = 0, [], [], []
+    for p in prior:
+        st = status.get(p["id"])
+        if st and st.status == "fixed":
+            fixed += 1
+            continue
+        title = p["finding"].split("\n", 1)[0].replace("**", "")
+        row = f"- `{p['path']}` — {title}: {st.note if st else 'no se pudo verificar'}"
+        ok = st is not None and st.status == "justified"
+        if any(f"[{_SEV_ES[s]}]" in title for s in ("critical", "high")):
+            decide.append(row + (" _(la explicación del hilo coincide con el código)_" if ok else ""))
+        elif ok:
+            justified.append(row)
+        else:
+            pending.append(row)
 
     out = [f"## 🤖 Revisión automática — {settings.model}", ""]
     if by_sev:
@@ -251,21 +289,32 @@ def _summary_md(result: review.ReviewOutput, resolved, spilled: list[str]) -> st
                 f"**{_SEV_ES[s]}**: {by_sev[s]}" for s in _SEV_ORDER if by_sev.get(s)
             )
         )
-    elif n_open := sum(1 for r in resolved if r.status == "open"):
-        out.append(f"Sin hallazgos nuevos. Anteriores sin resolver: {n_open}.")
+    elif decide or pending:
+        out.append(f"Sin hallazgos nuevos. Anteriores sin resolver: {len(decide) + len(pending)}.")
+    elif skipped:
+        out.append("Sin hallazgos en lo que se revisó, pero la revisión no fue completa.")
     else:
         out.append("Sin hallazgos que bloqueen el merge.")
     if result.overall:
         out += ["", result.overall]
 
-    if resolved:
-        icon = {"resolved": "✅", "open": "❌", "unknown": "❔"}
-        out += ["", "### Re-chequeo de hallazgos previos"]
+    if skipped:
+        out += ["", "### ⚠️ Lo que no se revisó completo", *skipped[:30]]
+        if len(skipped) > 30:
+            out.append(f"- … y {len(skipped) - 30} más")
+    if decide:
         out += [
-            f"- {icon.get(r.status, '❔')} `{r.path}` — {r.title}"
-            + (f" · {r.note}" if r.note else "")
-            for r in resolved
+            "",
+            "### 🛑 Necesita la decisión de una persona",
+            "Hallazgos críticos o altos que siguen sin corregirse en el código:",
+            *decide,
         ]
+    if pending:
+        out += ["", "### Hallazgos previos sin resolver", *pending]
+    if justified:
+        out += ["", "### Hallazgos previos descartados con razón", *justified]
+    if fixed:
+        out += ["", f"✅ Hallazgos previos corregidos: {fixed}."]
 
     if spilled:
         out += ["", "### Hallazgos fuera de las líneas modificadas", *spilled]
@@ -273,6 +322,6 @@ def _summary_md(result: review.ReviewOutput, resolved, spilled: list[str]) -> st
     out += [
         "",
         "---",
-        f"_Volver a correr la revisión: comentá `{settings.review_command}` en el PR._",
+        f"_Volver a correr la revisión: comenta `{settings.review_command}` en el PR._",
     ]
     return "\n".join(out)

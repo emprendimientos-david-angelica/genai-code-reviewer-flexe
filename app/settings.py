@@ -26,7 +26,10 @@ class Settings(BaseSettings):
     prompt_file: str = "prompt.md"
 
     # Org-wide path excludes (comma-separated globs)
-    exclude_globs: str = "**/*.lock,**/*.min.js,**/*.snap,dist/**,build/**,vendor/**,node_modules/**"
+    exclude_globs: str = (
+        "**/*.lock,**/package-lock.json,**/pnpm-lock.yaml,**/*.min.js,**/*.snap,"
+        "dist/**,build/**,vendor/**,node_modules/**,**/graphify-out/**"
+    )
 
     # Monitoring (optional — no-op when sentry_dsn is empty)
     sentry_dsn: str = ""
@@ -34,15 +37,17 @@ class Settings(BaseSettings):
     environment: str = "production"
 
     # Limits (cost control)
-    max_patch_chars: int = 12000        # per-file diff chars sent to the model
-    max_files: int = 40
+    max_patch_chars: int = 30000        # per-file diff chars sent to the model
+    max_total_patch_chars: int = 300000  # whole diff
+    max_files: int = 100
+    max_tool_calls: int = 40            # repo lookups (read/search) per review
+    max_rules_chars: int = 20000        # REVIEW.md + CLAUDE.md of the reviewed repo
     max_findings: int = 30
 
     review_command: str = "/genai-review"  # comment on a PR to re-run
 
     # Cost controls for the re-review loop.
     max_auto_reviews: int = 3        # automatic reviews per PR; review_command always bypasses
-    resolved_recheck_limit: int = 10  # re-check only the N most recent prior findings
     debounce_seconds: int = 45      # on push, wait then bail if a newer push landed (0 = off)
 
     # Cost guard: comma-separated org logins allowed to use this App.
