@@ -25,7 +25,7 @@ OK = {
     ],
     "overall": "bien",
 }
-stub = {"status": 200, "text": "", "stop": "end_turn", "error": "", "requests": []}
+stub = {"status": 200, "text": "", "stop": "end_turn", "error": "", "cut": False, "requests": []}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -40,6 +40,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps({"type": "error", "error": err}).encode())
             return
         self.send_header("content-type", "text/event-stream")
+        if stub["cut"]:  # promise more bytes than we send, then hang up
+            self.send_header("content-length", "99999")
         self.end_headers()
         usage = {"input_tokens": 1, "output_tokens": 1}
         events = [
@@ -52,7 +54,7 @@ class Handler(BaseHTTPRequestHandler):
             {"type": "message_delta", "delta": {"stop_reason": stub["stop"], "stop_sequence": None}, "usage": usage},
             {"type": "message_stop"},
         ]
-        for e in events:
+        for e in events[:3] if stub["cut"] else events:
             self.wfile.write(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode())
 
     def log_message(self, *a):
@@ -66,8 +68,8 @@ review._CLIENT = anthropic.Anthropic(
 )
 
 
-def answer(text="", stop="end_turn", status=200, error=""):
-    stub.update(status=status, text=text, stop=stop, error=error, requests=[])
+def answer(text="", stop="end_turn", status=200, error="", cut=False):
+    stub.update(status=status, text=text, stop=stop, error=error, cut=cut, requests=[])
 
 
 def run():
@@ -132,6 +134,13 @@ def test_unusable_output_raises():
 def test_resolved_check_failure_is_not_fatal():
     answer(status=500, error="boom")
     assert review.check_resolved([{"path": "a.py", "title": "t"}], "claude-opus-5-6", FILES) == []
+
+
+def test_connection_cut_mid_stream():
+    answer(json.dumps(OK), cut=True)
+    assert review.check_resolved([{"path": "a.py", "title": "t"}], "claude-opus-5-6", FILES) == []
+    (posted,) = run_webhook_job()
+    assert "no fue revisado" in posted["body"]
 
 
 def test_job_posts_findings_inline():
