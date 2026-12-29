@@ -193,11 +193,11 @@ def _run(
         spilled: list[str] = []
         for fnd in result.findings[: settings.max_findings]:
             block = f"**[{_SEV_ES[fnd.severity.value]}] {fnd.title}**\n\n{fnd.detail}"
-            if fnd.suggestion and "```" in fnd.suggestion:
-                # Already markdown: a second fence around it would end at the first.
+            if fnd.suggestion:
                 block += f"\n\n**Sugerencia:**\n\n{fnd.suggestion}"
-            elif fnd.suggestion:
-                block += f"\n\n```suggestion\n{fnd.suggestion}\n```"
+            # Never a ```suggestion block: GitHub's "Commit suggestion" button would
+            # replace the line with it, and it is often prose or a partial snippet.
+            block = block.replace("```suggestion", "```")
             if fnd.line in valid.get(fnd.path, set()):
                 inline.append(
                     {"path": fnd.path, "line": fnd.line, "side": "RIGHT", "body": block}

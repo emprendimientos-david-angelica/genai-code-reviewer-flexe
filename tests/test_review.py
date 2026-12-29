@@ -273,12 +273,14 @@ def test_threads_and_rules_from_github():
     assert RULES(type("R", (), {"get_contents": get})(), "main", 99) == "## REVIEW.md\nno uses float"
 
 
-def test_suggestion_with_its_own_fence_is_not_nested():
-    out = json.loads(json.dumps(OK))
-    out["findings"][0]["suggestion"] = "Usa:\n```py\ny = 1\n```"
-    answer(json.dumps(out))
-    (posted,) = run_webhook_job()
-    assert "```suggestion" not in posted["comments"][0]["body"]
+def test_suggestions_are_never_committable():
+    for text in ("Mueve la validación al servicio.", "Usa:\n```py\ny = 1\n```", "```suggestion\ny = 1\n```"):
+        out = json.loads(json.dumps(OK))
+        out["findings"][0]["suggestion"] = text
+        answer(json.dumps(out))
+        (posted,) = run_webhook_job()
+        body = posted["comments"][0]["body"]
+        assert "```suggestion" not in body and text.split("\n")[-2 if "\n" in text else 0] in body
 
 
 def test_job_reports_failure_on_pr():

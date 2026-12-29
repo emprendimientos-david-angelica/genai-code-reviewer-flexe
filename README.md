@@ -4,7 +4,7 @@ A self-hosted GitHub App that reviews pull requests with Anthropic's
 **Claude** models and posts the findings back on the PR.
 
 - **Inline comments** on the changed lines, one per finding, each with a severity
-  (`critical` / `high` / `medium` / `low`) and an optional `suggestion` block.
+  (`critical` / `high` / `medium` / `low`) and an optional suggested fix.
 - **One summary review** at the end of the PR: counts by severity, an overall
   note, and any findings that landed outside the diff.
 - **Re-review on push** to the PR (`synchronize`) and on a `/genai-review`
