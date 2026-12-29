@@ -81,14 +81,15 @@ class FakePR:
 
     head = type("H", (), {"sha": "abc"})()
 
-    def __init__(self):
+    def __init__(self, comments=()):
         self.posted = []
+        self.comments = list(comments)
 
     def get_reviews(self):
         return []
 
     def get_review_comments(self):
-        return []
+        return self.comments
 
     def get_files(self):
         return [type("F", (), f)() for f in FILES]
@@ -100,8 +101,13 @@ class FakePR:
         self.posted.append(kw)
 
 
-def run_webhook_job() -> list[dict]:
-    pr = FakePR()
+def bot_comment(body, reply_to=None):
+    user = type("U", (), {"login": "bot"})()
+    return type("C", (), {"path": "a.py", "body": body, "user": user, "in_reply_to_id": reply_to})()
+
+
+def run_webhook_job(comments=()) -> list[dict]:
+    pr = FakePR(comments)
     repo = type("R", (), {"get_pull": lambda self, n: pr})()
     main.gh.client_for_installation = lambda i: type("C", (), {"get_repo": lambda self, n: repo})()
     main.gh.app_bot_login = lambda: "bot"
@@ -147,6 +153,28 @@ def test_job_posts_findings_inline():
     answer(json.dumps(OK))
     (posted,) = run_webhook_job()
     assert posted["comments"][0]["line"] == 2 and "ALTA" in posted["body"]
+
+
+def test_rereview_sends_prior_findings():
+    answer(json.dumps(OK))
+    run_webhook_job([bot_comment("**[ALTA] viejo**"), bot_comment("respuesta", reply_to=1)])
+    sent = stub["requests"][0]["messages"][0]["content"]
+    assert "viejo" in sent and "NEW findings" in sent and "respuesta" not in sent
+
+
+def test_no_new_findings_is_not_reported_as_clean():
+    item = {"path": "a.py", "title": "viejo", "status": "open", "note": ""}
+    body = main._summary_md(review.ReviewOutput(), [review.ResolvedStatus(**item)], [])
+    assert "Anteriores sin resolver: 1" in body and "Sin hallazgos que bloqueen" not in body
+    assert "Sin hallazgos que bloqueen" in main._summary_md(review.ReviewOutput(), [], [])
+
+
+def test_suggestion_with_its_own_fence_is_not_nested():
+    out = json.loads(json.dumps(OK))
+    out["findings"][0]["suggestion"] = "Usa:\n```py\ny = 1\n```"
+    answer(json.dumps(out))
+    (posted,) = run_webhook_job()
+    assert "```suggestion" not in posted["comments"][0]["body"]
 
 
 def test_job_reports_failure_on_pr():

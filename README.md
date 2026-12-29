@@ -8,7 +8,7 @@ A self-hosted GitHub App that reviews pull requests with Anthropic's
 - **One summary review** at the end of the PR: counts by severity, an overall
   note, and any findings that landed outside the diff.
 - **Re-review on push** to the PR (`synchronize`) and on a `/genai-review`
-  comment. It re-runs the review **and** re-checks the previous findings,
+  comment. It re-runs the review, posting only new findings, **and** re-checks the previous ones,
   marking each ✅ resolved / ❌ open / ❔ unknown. Automatic re-reviews stop
   after `MAX_AUTO_REVIEWS` (default 3) per PR to bound cost; `/genai-review`
   always runs. Bursts of pushes are debounced.
@@ -57,6 +57,7 @@ GitHub can't create Apps via API, so do this in the UI:
 | Webhook URL | `https://PLACEHOLDER/webhook` (fix after first deploy) |
 | Webhook secret | a long random string — this is `GITHUB_WEBHOOK_SECRET` |
 | Repository permissions → **Pull requests** | Read and write |
+| Repository permissions → **Issues** | Read-only (needed to subscribe to **Issue comment**) |
 | Repository permissions → **Metadata** | Read-only (automatic) |
 | Subscribe to events | ✅ **Pull request**, ✅ **Issue comment** |
 | Where can this be installed? | *Only on this account* (see [multi-org](#using-it-on-more-than-one-org)) |

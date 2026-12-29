@@ -157,23 +157,27 @@ def _run(
             log.info("no reviewable files for %s#%s", repo_full, pr_number)
             return
 
-        result = review.run_review(
-            settings.prompt, settings.model, settings.effort, files
-        )
-
         prior = [
             {"path": c.path, "title": c.body[:160]}
             for c in pr.get_review_comments()
-            if c.user and c.user.login == me
-        ][-settings.resolved_recheck_limit :]
-        resolved = review.check_resolved(prior, settings.model, files)
+            if c.user and c.user.login == me and not c.in_reply_to_id
+        ]
+        result = review.run_review(
+            settings.prompt, settings.model, settings.effort, files, prior
+        )
+        resolved = review.check_resolved(
+            prior[-settings.resolved_recheck_limit :], settings.model, files
+        )
 
         valid = {f["filename"]: gh.commentable_lines(f["patch"]) for f in files}
         inline: list[dict] = []
         spilled: list[str] = []
         for fnd in result.findings[: settings.max_findings]:
             block = f"**[{_SEV_ES[fnd.severity.value]}] {fnd.title}**\n\n{fnd.detail}"
-            if fnd.suggestion:
+            if fnd.suggestion and "```" in fnd.suggestion:
+                # Already markdown: a second fence around it would end at the first.
+                block += f"\n\n**Sugerencia:**\n\n{fnd.suggestion}"
+            elif fnd.suggestion:
                 block += f"\n\n```suggestion\n{fnd.suggestion}\n```"
             if fnd.line in valid.get(fnd.path, set()):
                 inline.append(
@@ -247,6 +251,8 @@ def _summary_md(result: review.ReviewOutput, resolved, spilled: list[str]) -> st
                 f"**{_SEV_ES[s]}**: {by_sev[s]}" for s in _SEV_ORDER if by_sev.get(s)
             )
         )
+    elif n_open := sum(1 for r in resolved if r.status == "open"):
+        out.append(f"Sin hallazgos nuevos. Anteriores sin resolver: {n_open}.")
     else:
         out.append("Sin hallazgos que bloqueen el merge.")
     if result.overall:

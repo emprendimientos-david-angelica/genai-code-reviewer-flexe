@@ -97,11 +97,27 @@ def _patch_blob(files: list[dict]) -> str:
     return "\n\n".join(out)
 
 
-def run_review(prompt: str, model: str, effort: str, files: list[dict]) -> ReviewOutput:
+def run_review(
+    prompt: str, model: str, effort: str, files: list[dict], prior: list[dict] | None = None
+) -> ReviewOutput:
     """Raises on failure: an empty result would be posted as a clean review."""
-    return _ask(
+    content = (
         "Review the following pull request diff and return findings as JSON.\n\n"
-        + _patch_blob(files),
+        + _patch_blob(files)
+    )
+    if prior:
+        # Every finding opens a thread that blocks the merge, so a repeat costs
+        # the author twice. Open ones are already tracked by check_resolved.
+        content += (
+            "\n\nAlready reported on this PR in earlier reviews (JSON):\n"
+            + json.dumps(prior, ensure_ascii=False)
+            + "\n\nReturn only NEW findings. Leave out any problem already in that list, "
+            "even if it is still present, has moved to another line, or you would word it "
+            "differently. An empty `findings` list is a valid answer. In `overall`, count "
+            "only the new findings."
+        )
+    return _ask(
+        content,
         ReviewOutput,
         model=model,
         effort=effort,
