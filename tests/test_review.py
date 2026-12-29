@@ -109,11 +109,14 @@ class FakePR:
     head = type("H", (), {"sha": "abc"})()
     base = type("B", (), {"repo": None, "ref": "main"})()
 
-    def __init__(self):
+    def __init__(self, reviews=()):
         self.posted = []
+        self.reviews = [
+            type("Rev", (), {"user": type("U", (), {"login": "bot"})(), "body": b})() for b in reviews
+        ]
 
     def get_reviews(self):
-        return []
+        return self.reviews
 
     def get_files(self):
         return [type("F", (), {**f, "changes": 1})() for f in FILES]
@@ -132,15 +135,15 @@ def old(title, id=0, replies=()):
 SNAP = repo.Snapshot({"src/a.py": "def pay():\n    pass"})
 
 
-def run_webhook_job(prior=(), snapshot=SNAP) -> list[dict]:
-    pr = FakePR()
+def run_webhook_job(prior=(), snapshot=SNAP, reviews=(), forced=False) -> list[dict]:
+    pr = FakePR(reviews)
     fake = type("R", (), {"get_pull": lambda self, n: pr})()
     main.gh.client_for_installation = lambda i: type("C", (), {"get_repo": lambda self, n: fake})()
     main.gh.prior_findings = lambda *a: list(prior)
     main.gh.repo_rules = lambda *a: "REGLA-DEL-REPO"
     main.repo.load = lambda *a: snapshot
     main.gh.app_bot_login = lambda: "bot"
-    main._run(1, "o/r", 1, head_sha="abc")
+    main._run(1, "o/r", 1, forced=forced, head_sha="abc")
     return pr.posted
 
 
@@ -281,6 +284,18 @@ def test_suggestions_are_never_committable():
         (posted,) = run_webhook_job()
         body = posted["comments"][0]["body"]
         assert "```suggestion" not in body and text.split("\n")[-2 if "\n" in text else 0] in body
+
+
+def test_review_cap_is_announced_once():
+    answer(json.dumps(OK))
+    (notice,) = run_webhook_job(reviews=["r"] * 3)
+    assert "no se revisaron" in notice["body"] and "/genai-review" in notice["body"]
+    seen = ["r"] * 3 + [notice["body"]]
+    assert run_webhook_job(reviews=seen) == []  # already said
+    assert stub["requests"] == []  # and neither run called the model
+    (posted,) = run_webhook_job(reviews=seen, forced=True)
+    assert "ALTA" in posted["body"]
+    assert len(run_webhook_job(reviews=[*seen, posted["body"]])) == 1  # stale again
 
 
 def test_job_reports_failure_on_pr():

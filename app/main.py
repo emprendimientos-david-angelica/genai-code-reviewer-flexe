@@ -155,13 +155,13 @@ def _run(
         fetched_sha = pr.head.sha
 
         # Iteration cap. Automatic re-reviews stop after N; a `/genai-review`
-        # comment (forced) always runs. The last review's footer already tells
-        # the user how to force one.
+        # comment (forced) always runs. Say so on the PR once, or the new commits
+        # would look reviewed; a forced review re-arms the notice.
         if not forced:
-            n_prior = sum(
-                1 for r in pr.get_reviews() if r.user and r.user.login == me
-            )
-            if n_prior >= settings.max_auto_reviews:
+            mine = [r for r in pr.get_reviews() if r.user and r.user.login == me]
+            if len(mine) >= settings.max_auto_reviews:
+                if not mine or not (mine[-1].body or "").startswith(_CAP_TITLE):
+                    _post_cap_notice(pr)
                 log.info(
                     "skipping %s#%s: auto-review cap %d reached",
                     repo_full, pr_number, settings.max_auto_reviews,
@@ -239,6 +239,21 @@ def _run(
             scope.set_tag("repo", repo_full)
             scope.set_context("pr", {"number": pr_number})
             sentry_sdk.capture_exception()
+
+
+_CAP_TITLE = "## ⏸️ Los últimos commits no se revisaron"
+
+
+def _post_cap_notice(pr) -> None:
+    # A review and not an issue comment, for the reason given in _post_failure.
+    pr.create_review(
+        body=(
+            f"{_CAP_TITLE}\n\nEste PR llegó al límite de {settings.max_auto_reviews} revisiones "
+            "automáticas. **Lo que se suba después de la última revisión no se revisa solo.**\n\n"
+            f"_Para revisarlo antes del merge: comenta `{settings.review_command}` en el PR._"
+        ),
+        event="COMMENT",
+    )
 
 
 def _post_failure(pr, reason: str) -> None:
