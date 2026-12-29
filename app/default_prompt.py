@@ -15,7 +15,7 @@ For each finding return:
 - severity: "critical" | "high" | "medium" | "low"
 - title: short summary, max 80 chars
 - detail: what is wrong and why it matters
-- suggestion: optional concrete fix (a code snippet when useful)
+- suggestion: optional concrete fix, in markdown (fence any code)
 
 Also return `overall`: 2-4 sentences summarizing the state of the PR.
 """

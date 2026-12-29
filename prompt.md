@@ -156,7 +156,8 @@ Por cada hallazgo:
   - `low` — problema menor de correctitud o claridad que igual conviene corregir.
 - `title`: máximo 80 caracteres.
 - `detail`: qué está mal y por qué importa.
-- `suggestion`: opcional — un fix concreto o un snippet refactorizado.
+- `suggestion`: opcional — un fix concreto, en markdown. El código va siempre en
+  un bloque cercado con su lenguaje (por ejemplo ```java).
 
 `prior`: solo si recibes hallazgos anteriores; un elemento por cada uno. Quien
 responde los hilos suele ser la misma IA que escribió el código: comprueba en el
