@@ -1,7 +1,7 @@
 # ai-pr-reviewer
 
-A self-hosted GitHub App that reviews pull requests with Google's **Gemini**
-models and posts the findings back on the PR.
+A self-hosted GitHub App that reviews pull requests with Anthropic's
+**Claude** models and posts the findings back on the PR.
 
 - **Inline comments** on the changed lines, one per finding, each with a severity
   (`critical` / `high` / `medium` / `low`) and an optional `suggestion` block.
@@ -19,8 +19,8 @@ models and posts the findings back on the PR.
 - **Comment-only.** The bot never approves, requests changes, or merges. A
   malicious diff can at worst produce a noisy comment.
 
-> The reference deployment runs on **Cloud Run + Vertex AI**. It also runs with a
-> plain **Gemini API key** and no GCP at all — see [LLM backend](#llm-backend).
+> The reference deployment runs on **Cloud Run**, but any host works: all it needs
+> is a **Claude API key** — see [LLM backend](#llm-backend).
 
 ---
 
@@ -32,8 +32,8 @@ GitHub PR event ──HTTPS──▶  /webhook  (FastAPI)
                               │  drop events from orgs not in ALLOWED_ORGS
                               │  mint an installation token (GitHub App)
                               │  GET PR files + patches
-                              ├─▶ Gemini: diff → findings JSON
-                              ├─▶ Gemini: prior findings → resolved?
+                              ├─▶ Claude: diff → findings JSON
+                              ├─▶ Claude: prior findings → resolved?
                               └─▶ POST PR review: inline comments + summary
 ```
 
@@ -43,8 +43,8 @@ The review runs in a background thread; the webhook returns `202` immediately.
 
 ## Quick start
 
-You need: a GitHub org (or user) you can create an App on, and either a Gemini
-API key or a GCP project with Vertex AI enabled.
+You need: a GitHub org (or user) you can create an App on, and a
+Claude API key.
 
 ### 1. Create the GitHub App
 
@@ -72,7 +72,7 @@ Copy [`.env.example`](.env.example) to `.env` and fill it in. Minimum:
 GITHUB_APP_ID=...
 GITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END ...\n"
 GITHUB_WEBHOOK_SECRET=...            # >= 16 chars, matches the App
-GENAI_API_KEY=...                   # or GCP_PROJECT=... for Vertex
+ANTHROPIC_API_KEY=...
 ALLOWED_ORGS=my-org                 # strongly recommended
 ```
 
@@ -98,8 +98,8 @@ docker run -p 8080:8080 --env-file .env ai-pr-reviewer
 builds the image, pushes it to Artifact Registry and deploys. It reads
 `GCP_PROJECT_ID`, `GCP_SA_KEY`, `GH_APP_ID` from Actions **secrets** and lets you
 override region / service name / secret names via Actions **variables** (see the
-comment at the top of the file). Secrets `GITHUB_APP_PRIVATE_KEY` and
-`GITHUB_WEBHOOK_SECRET` are pulled from GCP Secret Manager at deploy time.
+comment at the top of the file). Secrets `GITHUB_APP_PRIVATE_KEY`,
+`GITHUB_WEBHOOK_SECRET` and `ANTHROPIC_API_KEY` are pulled from GCP Secret Manager at deploy time.
 
 ### 4. Wire the webhook and install
 
@@ -113,16 +113,18 @@ The **Install App** page is the per-repo on/off switch.
 
 ## LLM backend
 
-Pick one, in `.env` / the environment:
+Set `ANTHROPIC_API_KEY` to a key from the
+[Claude Console](https://platform.claude.com/keys/api-keys). Pick the model with
+`MODEL` and how hard it thinks with `EFFORT`.
 
-| Mode | Set | Notes |
-|---|---|---|
-| **Gemini API key** | `GENAI_API_KEY` | Simplest. Runs anywhere. Get a key from Google AI Studio. |
-| **Vertex AI** | `GCP_PROJECT` (leave `GENAI_API_KEY` empty) | No key in env — uses Application Default Credentials / the Cloud Run runtime service account. `VERTEX_LOCATION` defaults to `global` (Gemini 3.x is only served there). |
+Claude Max, Ultra and Team plans include monthly API credits that can pay for
+this: see [API credits for subscribers](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers).
+Give the reviewer its own workspace with a spend limit so it can't use them all.
 
-Both go through the same `google-genai` SDK. Other providers (OpenAI, Anthropic)
-are not wired up — [`app/review.py`](app/review.py) is the only file that talks
-to a model; a PR is welcome.
+If the model call fails (no credits, rate limit, bad key), the bot says so on the
+PR instead of posting an empty review.
+
+[`app/review.py`](app/review.py) is the only file that talks to a model.
 
 ---
 
@@ -135,12 +137,10 @@ All via environment variables (see [`.env.example`](.env.example) for the full l
 | `GITHUB_APP_ID` | — | GitHub App ID (required) |
 | `GITHUB_APP_PRIVATE_KEY` | — | App private key, PEM (required) |
 | `GITHUB_WEBHOOK_SECRET` | — | Webhook HMAC secret (required — service won't start if unset; warns if shorter than 16 chars) |
-| `GENAI_API_KEY` | `""` | Gemini API key. If set, used instead of Vertex |
-| `GCP_PROJECT` | `""` | GCP project for Vertex AI (required if no API key) |
-| `VERTEX_LOCATION` | `global` | Vertex location (Gemini 3.x needs `global`) |
-| `MODEL` | `gemini-3.8-flash` | Model id |
-| `THINKING_BUDGET` | `2048` | Thinking tokens; `0` = off (cheapest) |
-| `REQUEST_TIMEOUT` | `300` | Seconds per model call |
+| `ANTHROPIC_API_KEY` | — | Claude API key (required) |
+| `MODEL` | `claude-opus-5-6` | Claude model id |
+| `EFFORT` | `medium` | `low` / `medium` / `high` / `xhigh` / `max`. Lower is cheaper |
+| `REQUEST_TIMEOUT` | `300` | Seconds without data before a model call times out |
 | `ALLOWED_ORGS` | `""` | Comma-separated org logins allowed to use this App. **Empty = every install is served** (and costs you model calls). Case-insensitive |
 | `PROMPT_FILE` | `prompt.md` | Review prompt file, relative to repo root |
 | `EXCLUDE_GLOBS` | lockfiles, `dist/**`, `node_modules/**`, … | Paths skipped in the diff |
@@ -211,13 +211,15 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md). Run the self-checks before a PR:
 ```bash
 python -m app.gh          # diff-hunk parser + signature guard
 python -m tests.test_config
+python -m tests.test_review
 ```
 
 ## Cost
 
-Gemini 3.8 Flash, ~5k–30k tokens per PR → roughly US$0.02 per review at list price.
-`THINKING_BUDGET=0` makes it cheaper (the resolved-check call already runs with
-thinking off). Cloud Run `--min-instances=0` = pay only while a review runs.
+Claude Opus 5.6 lists at US$4 / US$20 per million input / output tokens. A large PR
+(~30k tokens in, ~5k out) is roughly US$0.22, and about US$0.40 when prior findings
+are re-checked. `EFFORT=low` or `MODEL=claude-sonnet-5-6` (half the price) is cheaper.
+Cloud Run `--min-instances=0` = pay only while a review runs.
 
 ## License
 

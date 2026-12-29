@@ -3,8 +3,8 @@ name: Deploy to Cloud Run
 # Override any of these per fork via repo Variables (Settings -> Secrets and
 # variables -> Actions -> Variables). Defaults keep the reference deployment
 # working with no Variables set.
-#   GCP_REGION, AR_REPOSITORY, SERVICE_NAME, RUNTIME_SA, VERTEX_LOCATION, MODEL,
-#   GH_PRIVATE_KEY_SECRET, WEBHOOK_SECRET_NAME
+#   GCP_REGION, AR_REPOSITORY, SERVICE_NAME, RUNTIME_SA, MODEL,
+#   GH_PRIVATE_KEY_SECRET, WEBHOOK_SECRET_NAME, ANTHROPIC_KEY_SECRET
 # Secrets required: GCP_PROJECT_ID, GCP_SA_KEY, GH_APP_ID  (SENTRY_DSN optional)
 # Variable optional: ALLOWED_ORGS
 
@@ -19,10 +19,10 @@ env:
   REGION: ${{ vars.GCP_REGION || 'us-east1' }}
   REPOSITORY: ${{ vars.AR_REPOSITORY || 'lasecre-repo' }}
   RUNTIME_SA: ${{ vars.RUNTIME_SA || 'genai-reviewer-runtime' }}
-  VERTEX_LOCATION: ${{ vars.VERTEX_LOCATION || 'global' }}
-  MODEL: ${{ vars.MODEL || 'gemini-3.8-flash' }}
+  MODEL: ${{ vars.MODEL || 'claude-opus-5-6' }}
   GH_PRIVATE_KEY_SECRET: ${{ vars.GH_PRIVATE_KEY_SECRET || 'genai-reviewer-gh-private-key' }}
   WEBHOOK_SECRET_NAME: ${{ vars.WEBHOOK_SECRET_NAME || 'genai-reviewer-webhook-secret' }}
+  ANTHROPIC_KEY_SECRET: ${{ vars.ANTHROPIC_KEY_SECRET || 'genai-reviewer-anthropic-api-key' }}
 
 jobs:
   deploy:
@@ -65,8 +65,8 @@ jobs:
             --memory=512Mi
             --no-cpu-throttling
             --service-account=${{ env.RUNTIME_SA }}@${{ env.PROJECT_ID }}.iam.gserviceaccount.com
-            --set-env-vars=^|^GITHUB_APP_ID=${{ secrets.GH_APP_ID }}|GCP_PROJECT=${{ env.PROJECT_ID }}|VERTEX_LOCATION=${{ env.VERTEX_LOCATION }}|MODEL=${{ env.MODEL }}|ENVIRONMENT=production|SENTRY_DSN=${{ secrets.SENTRY_DSN }}|ALLOWED_ORGS=${{ vars.ALLOWED_ORGS }}
-            --set-secrets=GITHUB_APP_PRIVATE_KEY=${{ env.GH_PRIVATE_KEY_SECRET }}:latest,GITHUB_WEBHOOK_SECRET=${{ env.WEBHOOK_SECRET_NAME }}:latest
+            --set-env-vars=^|^GITHUB_APP_ID=${{ secrets.GH_APP_ID }}|MODEL=${{ env.MODEL }}|ENVIRONMENT=production|SENTRY_DSN=${{ secrets.SENTRY_DSN }}|ALLOWED_ORGS=${{ vars.ALLOWED_ORGS }}
+            --set-secrets=GITHUB_APP_PRIVATE_KEY=${{ env.GH_PRIVATE_KEY_SECRET }}:latest,GITHUB_WEBHOOK_SECRET=${{ env.WEBHOOK_SECRET_NAME }}:latest,ANTHROPIC_API_KEY=${{ env.ANTHROPIC_KEY_SECRET }}:latest
 
       - name: Show deployed URL
         run: |

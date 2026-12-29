@@ -8,7 +8,7 @@ import os
 os.environ.setdefault("GITHUB_APP_ID", "1")
 os.environ.setdefault("GITHUB_APP_PRIVATE_KEY", "dummy")
 os.environ.setdefault("GITHUB_WEBHOOK_SECRET", "x" * 20)
-os.environ.setdefault("GENAI_API_KEY", "dummy")
+os.environ.setdefault("ANTHROPIC_API_KEY", "dummy")
 
 from app.settings import Settings  # noqa: E402
 
@@ -18,7 +18,7 @@ def s(**over) -> Settings:
         github_app_id="1",
         github_app_private_key="dummy",
         github_webhook_secret="x" * 20,
-        genai_api_key="dummy",
+        anthropic_api_key="dummy",
     )
     base.update(over)
     return Settings(**base)
@@ -49,7 +49,7 @@ def test_check_warns_on_short_secret():
 
 def test_check_requires_llm_backend():
     try:
-        s(genai_api_key="", gcp_project="").check()
+        s(anthropic_api_key="").check()
     except RuntimeError:
         pass
     else:

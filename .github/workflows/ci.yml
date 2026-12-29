@@ -12,7 +12,7 @@ jobs:
       GITHUB_APP_ID: "1"
       GITHUB_APP_PRIVATE_KEY: dummy
       GITHUB_WEBHOOK_SECRET: xxxxxxxxxxxxxxxxxxxx
-      GENAI_API_KEY: dummy
+      ANTHROPIC_API_KEY: dummy
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -21,6 +21,7 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -m app.gh              # diff-hunk parser + signature guard
       - run: python -m tests.test_config   # settings / allowlist / exclude / guards
+      - run: python -m tests.test_review   # model call shape + failure notices
       - run: python -c "import app.main"   # import-time wiring / syntax
       # Production sets SENTRY_DSN, which runs sentry_sdk.init at import; a
       # breaking sentry-sdk release crashed the container before this check.

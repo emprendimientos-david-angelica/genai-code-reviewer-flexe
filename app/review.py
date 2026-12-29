@@ -3,10 +3,10 @@ from __future__ import annotations
 import json
 import logging
 from enum import Enum
+from typing import Literal, TypeVar
 
-from google import genai
-from google.genai import types
-from pydantic import BaseModel, Field
+import anthropic
+from pydantic import BaseModel, Field, ValidationError
 
 from .settings import settings
 
@@ -37,7 +37,7 @@ class ReviewOutput(BaseModel):
 class ResolvedStatus(BaseModel):
     path: str
     title: str
-    status: str  # "resolved" | "open" | "unknown"
+    status: Literal["resolved", "open", "unknown"]
     note: str = ""
 
 
@@ -45,24 +45,46 @@ class ResolvedOutput(BaseModel):
     items: list[ResolvedStatus] = Field(default_factory=list)
 
 
-# Built once at import, on the main thread. A fresh genai.Client per call closes
-# the shared httpx transport on GC ("Cannot send a request, client closed"), and
-# building it inside anyio's threadpool leaves the transport orphaned. Worker
-# threads reuse this instance (httpx sync client is safe across threads).
-_http_opts = types.HttpOptions(timeout=settings.request_timeout * 1000)  # ms
-if settings.genai_api_key:
-    _CLIENT = genai.Client(api_key=settings.genai_api_key, http_options=_http_opts)
-else:
-    _CLIENT = genai.Client(
-        vertexai=True,
-        project=settings.gcp_project,
-        location=settings.vertex_location,
-        http_options=_http_opts,
+class ReviewError(RuntimeError):
+    """The model answered, but with nothing we can post as a review."""
+
+
+# Built once at import and shared by the worker threads. The SDK retries 429s,
+# 5xx and connection errors on its own.
+_CLIENT = anthropic.Anthropic(
+    api_key=settings.anthropic_api_key, timeout=settings.request_timeout
+)
+
+# Thinking counts against max_tokens, so leave room beyond the JSON itself.
+_MAX_TOKENS = 32000
+
+T = TypeVar("T", bound=BaseModel)
+
+
+def _ask(content: str, schema: type[T], *, model: str, effort: str, system: str | None = None) -> T:
+    # `fallbacks`: security-heavy diffs can trip the model's safety classifiers;
+    # "default" retries a declined request on another Claude model server-side.
+    try:
+        with _CLIENT.beta.messages.stream(
+            model=model,
+            max_tokens=_MAX_TOKENS,
+            system=system if system else anthropic.omit,
+            messages=[{"role": "user", "content": content}],
+            output_config={"effort": effort},
+            output_format=schema,
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+        ) as stream:
+            msg = stream.get_final_message()
+    except ValidationError as exc:  # JSON cut short
+        raise ReviewError("model output did not match the schema") from exc
+    if msg.stop_reason != "end_turn" or msg.parsed_output is None:
+        raise ReviewError(f"no usable model output (stop_reason={msg.stop_reason})")
+    log.info(
+        "model call: model=%s in=%d out=%d",
+        msg.model, msg.usage.input_tokens, msg.usage.output_tokens,
     )
-
-
-def _client() -> genai.Client:
-    return _CLIENT
+    return msg.parsed_output
 
 
 def _patch_blob(files: list[dict]) -> str:
@@ -75,33 +97,22 @@ def _patch_blob(files: list[dict]) -> str:
     return "\n\n".join(out)
 
 
-def run_review(prompt: str, model: str, thinking_budget: int, files: list[dict]) -> ReviewOutput:
-    contents = (
+def run_review(prompt: str, model: str, effort: str, files: list[dict]) -> ReviewOutput:
+    """Raises on failure: an empty result would be posted as a clean review."""
+    return _ask(
         "Review the following pull request diff and return findings as JSON.\n\n"
-        + _patch_blob(files)
-    )
-    resp = _client().models.generate_content(
+        + _patch_blob(files),
+        ReviewOutput,
         model=model,
-        contents=contents,
-        config=types.GenerateContentConfig(
-            system_instruction=prompt,
-            temperature=0.0,
-            response_mime_type="application/json",
-            response_schema=ReviewOutput,
-            thinking_config=types.ThinkingConfig(thinking_budget=thinking_budget),
-        ),
+        effort=effort,
+        system=prompt,
     )
-    try:
-        return resp.parsed or ReviewOutput.model_validate_json(resp.text)
-    except Exception:  # noqa: BLE001 - never let a bad model response 500 the webhook
-        log.exception("could not parse review output; raw=%s", getattr(resp, "text", None))
-        return ReviewOutput()
 
 
 def check_resolved(prior: list[dict], model: str, files: list[dict]) -> list[ResolvedStatus]:
     if not prior:
         return []
-    contents = (
+    content = (
         "Prior review findings (JSON):\n"
         + json.dumps(prior, ensure_ascii=False)
         + "\n\nCurrent PR diff:\n\n"
@@ -109,19 +120,24 @@ def check_resolved(prior: list[dict], model: str, files: list[dict]) -> list[Res
         + "\n\nFor each prior finding, decide whether it is now `resolved` in the "
         "current diff, still `open`, or `unknown`. Keep the same path/title."
     )
-    resp = _client().models.generate_content(
-        model=model,
-        contents=contents,
-        config=types.GenerateContentConfig(
-            temperature=0.0,
-            response_mime_type="application/json",
-            response_schema=ResolvedOutput,
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
-        ),
-    )
     try:
-        parsed = resp.parsed or ResolvedOutput.model_validate_json(resp.text)
-        return parsed.items
-    except Exception:  # noqa: BLE001
-        log.exception("could not parse resolved-check output")
+        return _ask(content, ResolvedOutput, model=model, effort="low").items
+    except (ReviewError, anthropic.APIError):
+        # Secondary to the review itself: post the findings without the re-check.
+        log.exception("resolved-check failed")
         return []
+
+
+def failure_reason(exc: Exception) -> str | None:
+    """Text safe to post on the PR, or None if `exc` is not a model failure."""
+    if isinstance(exc, ReviewError):
+        return "el modelo no devolvió una revisión utilizable"
+    if not isinstance(exc, anthropic.APIError):
+        return None
+    if "credit balance is too low" in str(exc):
+        return "se agotaron los créditos de la API de Claude"
+    if isinstance(exc, anthropic.RateLimitError):
+        return "se alcanzó el límite de uso de la API de Claude"
+    if isinstance(exc, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
+        return "la API de Claude rechazó la credencial"
+    return "la API de Claude no respondió correctamente"

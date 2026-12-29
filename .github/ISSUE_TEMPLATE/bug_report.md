@@ -12,6 +12,5 @@ labels: bug
 
 **Environment**
 - Deploy target: Cloud Run / Docker / local
-- LLM backend: Vertex / Gemini API key
 - Model:
 - Relevant logs (redact secrets):

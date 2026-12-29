@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -13,18 +14,13 @@ class Settings(BaseSettings):
     github_app_private_key: str          # PEM contents; \n-escaped is fine
     github_webhook_secret: str
 
-    # LLM backend. Two ways to reach Gemini, pick one:
-    #  - Gemini API key (simplest, deploy anywhere): set genai_api_key.
-    #  - Vertex AI (no key, uses ADC / the runtime service account): leave
-    #    genai_api_key empty and set gcp_project.
-    genai_api_key: str = ""
-    gcp_project: str = ""
-    vertex_location: str = "global"     # Gemini 3.x only exists in "global"
-    model: str = "gemini-3.8-flash"
-    thinking_budget: int = 2048         # 0 disables thinking (cheapest)
-    # 3.8-flash takes ~25-100s on a full PR and has gone past 150s; the review
-    # runs in a background thread, so a generous ceiling costs nothing.
-    request_timeout: int = 300          # seconds per model call
+    # LLM backend: Claude API key from the Claude Console.
+    anthropic_api_key: str = ""
+    model: str = "claude-opus-5-6"
+    effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"  # thinking depth / cost
+    # Seconds without data before a model call times out. The review runs in a
+    # background thread, so a generous ceiling costs nothing.
+    request_timeout: int = 300
 
     # One org-wide review prompt. Edit prompt.md in this repo and redeploy.
     prompt_file: str = "prompt.md"
@@ -82,11 +78,8 @@ class Settings(BaseSettings):
                 "GITHUB_WEBHOOK_SECRET is not set. The webhook signature check "
                 "cannot work without it."
             )
-        if not self.genai_api_key and not self.gcp_project:
-            raise RuntimeError(
-                "No LLM backend configured: set GENAI_API_KEY, or set GCP_PROJECT "
-                "to use Vertex AI."
-            )
+        if not self.anthropic_api_key:
+            raise RuntimeError("No LLM backend configured: set ANTHROPIC_API_KEY.")
         warnings = []
         if len(self.github_webhook_secret) < 16:
             warnings.append(

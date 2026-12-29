@@ -5,6 +5,7 @@ import threading
 import time
 from fnmatch import fnmatch
 
+import anthropic
 import sentry_sdk
 from fastapi import FastAPI, Header, Request, Response
 
@@ -48,8 +49,8 @@ def _spawn(
     forced: bool = False,
     head_sha: str | None = None,
 ) -> None:
-    # A dedicated OS thread, not anyio's threadpool: the google-genai sync client
-    # misbehaves ("httpx client closed") when driven from that pool.
+    # A dedicated OS thread, not anyio's threadpool: a review blocks for minutes
+    # (debounce + model calls) and would starve the pool.
     threading.Thread(
         target=_run,
         args=(installation_id, repo_full, pr_number, forced, head_sha),
@@ -118,6 +119,7 @@ def _run(
     forced: bool = False,
     head_sha: str | None = None,
 ) -> None:
+    pr = None
     try:
         # Debounce a burst of pushes: wait, then bail if a newer push landed —
         # the event for that push will do the review instead.
@@ -156,7 +158,7 @@ def _run(
             return
 
         result = review.run_review(
-            settings.prompt, settings.model, settings.thinking_budget, files
+            settings.prompt, settings.model, settings.effort, files
         )
 
         prior = [
@@ -180,7 +182,7 @@ def _run(
             else:
                 spilled.append(f"- `{fnd.path}:{fnd.line}` — {block}")
 
-        # Gemini can take a while (two sequential calls). If new commits landed
+        # The model can take a while (two sequential calls). If new commits landed
         # on the PR meanwhile, our line numbers no longer match GitHub's current
         # diff and create_review would 422 on the *whole* batch — bail instead of
         # losing every finding. The next push (or /genai-review) reviews fresh.
@@ -202,9 +204,11 @@ def _run(
             repo_full, pr_number, len(inline), len(spilled), len(resolved),
         )
     except Exception as exc:  # noqa: BLE001 - background task, log and move on
-        # 429 from the model is expected backpressure (shared quota), not a bug —
-        # log it, don't page.
-        if getattr(exc, "code", None) == 429 or "RESOURCE_EXHAUSTED" in str(exc):
+        reason = review.failure_reason(exc)
+        if reason and pr is not None:
+            _post_failure(pr, reason)
+        # 429 from the model is expected backpressure, not a bug: don't page.
+        if isinstance(exc, anthropic.RateLimitError):
             log.warning("review rate-limited for %s#%s: %s", repo_full, pr_number, exc)
             return
         log.exception("review failed for %s#%s", repo_full, pr_number)
@@ -212,6 +216,23 @@ def _run(
             scope.set_tag("repo", repo_full)
             scope.set_context("pr", {"number": pr_number})
             sentry_sdk.capture_exception()
+
+
+def _post_failure(pr, reason: str) -> None:
+    # A review, not an issue comment: the text names the review command, and an
+    # issue comment containing it would re-trigger the webhook in a loop. It also
+    # counts toward max_auto_reviews, which bounds the notices per PR.
+    try:
+        pr.create_review(
+            body=(
+                f"## ⚠️ No se pudo revisar este PR\n\nMotivo: {reason}. "
+                "**Este PR no fue revisado.**\n\n"
+                f"_Para reintentar: comentá `{settings.review_command}` en el PR._"
+            ),
+            event="COMMENT",
+        )
+    except Exception:  # noqa: BLE001 - the original error still gets reported
+        log.exception("could not post the failure notice")
 
 
 def _summary_md(result: review.ReviewOutput, resolved, spilled: list[str]) -> str:

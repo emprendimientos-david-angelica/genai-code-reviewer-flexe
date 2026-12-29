@@ -20,6 +20,7 @@ URL while iterating against a real test App.
 ```bash
 python -m app.gh             # diff-hunk parser + signature guard self-check
 python -m tests.test_config  # settings / allowlist / exclude parsing
+python -m tests.test_review  # model call shape + failure notices
 ```
 
 If you touch review logic, describe how you tested it against a real PR.
@@ -27,8 +28,7 @@ If you touch review logic, describe how you tested it against a real PR.
 ## Scope
 
 - Bug fixes and small quality improvements: just open a PR.
-- New LLM providers: isolate the change to `app/review.py`; keep the existing
-  Vertex and API-key paths working.
+- New LLM providers: isolate the change to `app/review.py`.
 - Larger features (queue-based processing, per-repo prompts, GitHub Enterprise
   support): open an issue first so we can agree on the shape.
 
