@@ -153,7 +153,7 @@ All via environment variables (see [`.env.example`](.env.example) for the full l
 | `MAX_RULES_CHARS` | `20000` | Max chars read from `REVIEW.md` + `CLAUDE.md` |
 | `MAX_FINDINGS` | `30` | Max findings posted per review |
 | `REVIEW_COMMAND` | `/genai-review` | PR comment that re-triggers a review (bypasses the cap) |
-| `MAX_AUTO_REVIEWS` | `3` | Automatic reviews per PR before auto-review stops. Comment `REVIEW_COMMAND` to force more |
+| `MAX_AUTO_REVIEWS` | `3` | Automatic reviews per PR before auto-review stops, with a notice on the PR. Comment `REVIEW_COMMAND` to force more |
 | `DEBOUNCE_SECONDS` | `45` | On push, wait this long and skip the review if a newer push arrived. `0` disables |
 | `SENTRY_DSN` | `""` | Optional. Error reporting; no-op when empty |
 
