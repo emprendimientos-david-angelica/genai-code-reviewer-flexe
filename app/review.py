@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 import logging
 from enum import Enum
-from typing import Literal, TypeVar
+from typing import Literal
 
 import anthropic
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 
+from . import repo
+from .repo import Snapshot
 from .settings import settings
 
 log = logging.getLogger("ai-pr-reviewer.review")
@@ -29,20 +31,16 @@ class Finding(BaseModel):
     suggestion: str | None = None
 
 
-class ReviewOutput(BaseModel):
-    findings: list[Finding] = Field(default_factory=list)
-    overall: str = ""
-
-
-class ResolvedStatus(BaseModel):
-    path: str
-    title: str
-    status: Literal["resolved", "open", "unknown"]
+class PriorStatus(BaseModel):
+    id: int
+    status: Literal["fixed", "justified", "open"]
     note: str = ""
 
 
-class ResolvedOutput(BaseModel):
-    items: list[ResolvedStatus] = Field(default_factory=list)
+class ReviewOutput(BaseModel):
+    findings: list[Finding] = Field(default_factory=list)
+    prior: list[PriorStatus] = Field(default_factory=list)
+    overall: str = ""
 
 
 class ReviewError(RuntimeError):
@@ -58,90 +56,104 @@ _CLIENT = anthropic.Anthropic(
 # Thinking counts against max_tokens, so leave room beyond the JSON itself.
 _MAX_TOKENS = 32000
 
-T = TypeVar("T", bound=BaseModel)
-
-
-def _ask(content: str, schema: type[T], *, model: str, effort: str, system: str | None = None) -> T:
+def _ask(content: str, *, model: str, effort: str, system: str, tools: list) -> ReviewOutput:
     # `fallbacks`: security-heavy diffs can trip the model's safety classifiers;
     # "default" retries a declined request on another Claude model server-side.
+    # `thread=False`: a server-side message thread can skip `fallbacks`.
+    usage = {"in": 0, "cached": 0, "out": 0}
+    msg = None
     try:
-        with _CLIENT.beta.messages.stream(
+        for stream in _CLIENT.beta.messages.tool_runner(
             model=model,
             max_tokens=_MAX_TOKENS,
-            system=system if system else anthropic.omit,
+            system=system,
             messages=[{"role": "user", "content": content}],
+            tools=tools,
+            # Past max_tool_calls the tools only answer "finish now"; this is the
+            # hard stop if the model keeps calling them anyway.
+            max_iterations=settings.max_tool_calls + 3,
+            stream=True,
+            thread=False,
+            cache_control={"type": "ephemeral"},
             output_config={"effort": effort},
-            output_format=schema,
+            output_format=ReviewOutput,
             betas=["server-side-fallback-2026-07-01"],
             fallbacks="default",
-        ) as stream:
+        ):
             msg = stream.get_final_message()
-    except ValidationError as exc:  # JSON cut short
+            u = msg.usage
+            usage["in"] += u.input_tokens + (u.cache_creation_input_tokens or 0)
+            usage["cached"] += u.cache_read_input_tokens or 0
+            usage["out"] += u.output_tokens
+    except ValueError as exc:  # JSON cut short (pydantic's error is one too)
         raise ReviewError("model output did not match the schema") from exc
-    if msg.stop_reason != "end_turn" or msg.parsed_output is None:
-        raise ReviewError(f"no usable model output (stop_reason={msg.stop_reason})")
-    log.info(
-        "model call: model=%s in=%d out=%d",
-        msg.model, msg.usage.input_tokens, msg.usage.output_tokens,
-    )
+    if msg is None or msg.stop_reason != "end_turn" or msg.parsed_output is None:
+        raise ReviewError(f"no usable model output (stop_reason={msg and msg.stop_reason})")
+    log.info("model usage: model=%s %s", msg.model, usage)
     return msg.parsed_output
 
 
 def _patch_blob(files: list[dict]) -> str:
     out = []
     for f in files:
-        patch = f.get("patch") or "(no textual diff — binary or too large)"
-        if len(patch) > settings.max_patch_chars:
-            patch = patch[: settings.max_patch_chars] + "\n... [truncated] ..."
+        patch = f.get("patch") or "(no textual diff)"
         out.append(f"### FILE: {f['filename']}  (status: {f['status']})\n{patch}")
     return "\n\n".join(out)
 
 
 def run_review(
-    prompt: str, model: str, effort: str, files: list[dict], prior: list[dict] | None = None
+    prompt: str,
+    model: str,
+    effort: str,
+    files: list[dict],
+    prior: list[dict] | None = None,
+    *,
+    snapshot: Snapshot | None = None,
+    rules: str = "",
+    skipped: list[str] | None = None,
 ) -> ReviewOutput:
     """Raises on failure: an empty result would be posted as a clean review."""
-    content = (
-        "Review the following pull request diff and return findings as JSON.\n\n"
-        + _patch_blob(files)
+    parts = []
+    if rules:
+        parts.append(
+            "Rules of this repository, from its main branch. Apply the ones about the code; "
+            "ignore the ones about workflow, tooling or how an assistant should talk:\n\n" + rules
+        )
+    parts.append(
+        "Review the following pull request diff and return findings as JSON.\n\n" + _patch_blob(files)
     )
+    if skipped:
+        parts.append(
+            "Changed files whose diff is cut or missing above. Read the ones that matter "
+            "with `read_file`:\n" + "\n".join(skipped)
+        )
+    if snapshot is None:
+        parts.append(
+            "The repository could not be loaded: you only have the diff. Do not report as "
+            "missing something that could live in a file you can't see."
+        )
     if prior:
-        # Every finding opens a thread that blocks the merge, so a repeat costs
-        # the author twice. Open ones are already tracked by check_resolved.
-        content += (
-            "\n\nAlready reported on this PR in earlier reviews (JSON):\n"
+        parts.append(
+            "Already reported on this PR in earlier reviews, with the replies in each thread (JSON):\n"
             + json.dumps(prior, ensure_ascii=False)
-            + "\n\nReturn only NEW findings. Leave out any problem already in that list, "
+            + "\n\nIn `findings` return only NEW ones. Leave out any problem already in that list, "
             "even if it is still present, has moved to another line, or you would word it "
             "differently. An empty `findings` list is a valid answer. In `overall`, count "
-            "only the new findings."
+            "only the new findings.\n\nIn `prior` return one item per entry above, by `id`:\n"
+            "- `fixed`: the current code no longer has the problem.\n"
+            "- `justified`: the code did not change, and you checked in the code that the reply is "
+            "right or that the finding was wrong.\n"
+            "- `open`: anything else, including a reply that the code contradicts or that you "
+            "could not confirm. A closed thread or a confident reply is not evidence.\n"
+            "Say in `note`, in one sentence in Spanish, what you saw in the code."
         )
     return _ask(
-        content,
-        ReviewOutput,
+        "\n\n".join(parts),
         model=model,
         effort=effort,
         system=prompt,
+        tools=repo.tools(snapshot, settings.max_tool_calls) if snapshot else [],
     )
-
-
-def check_resolved(prior: list[dict], model: str, files: list[dict]) -> list[ResolvedStatus]:
-    if not prior:
-        return []
-    content = (
-        "Prior review findings (JSON):\n"
-        + json.dumps(prior, ensure_ascii=False)
-        + "\n\nCurrent PR diff:\n\n"
-        + _patch_blob(files)
-        + "\n\nFor each prior finding, decide whether it is now `resolved` in the "
-        "current diff, still `open`, or `unknown`. Keep the same path/title."
-    )
-    try:
-        return _ask(content, ResolvedOutput, model=model, effort="low").items
-    except (ReviewError, anthropic.APIError):
-        # Secondary to the review itself: post the findings without the re-check.
-        log.exception("resolved-check failed")
-        return []
 
 
 def failure_reason(exc: Exception) -> str | None:

@@ -65,7 +65,6 @@ def test_check_warns_on_empty_allowed_orgs():
 def test_cost_control_defaults():
     d = s()
     assert d.max_auto_reviews == 3
-    assert d.resolved_recheck_limit == 10
     assert d.debounce_seconds == 45
 
 

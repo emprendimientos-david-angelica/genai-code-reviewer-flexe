@@ -31,9 +31,9 @@ GitHub PR event ──HTTPS──▶  /webhook  (FastAPI)
                               │  verify HMAC signature (X-Hub-Signature-256)
                               │  drop events from orgs not in ALLOWED_ORGS
                               │  mint an installation token (GitHub App)
-                              │  GET PR files + patches
-                              ├─▶ Claude: diff → findings JSON
-                              ├─▶ Claude: prior findings → resolved?
+                              │  GET PR files + patches, threads, REVIEW.md / CLAUDE.md
+                              │  load the repo at the PR head (in memory)
+                              ├─▶ Claude: diff + read/search tools → findings JSON
                               └─▶ POST PR review: inline comments + summary
 ```
 
@@ -57,6 +57,7 @@ GitHub can't create Apps via API, so do this in the UI:
 | Webhook URL | `https://PLACEHOLDER/webhook` (fix after first deploy) |
 | Webhook secret | a long random string — this is `GITHUB_WEBHOOK_SECRET` |
 | Repository permissions → **Pull requests** | Read and write |
+| Repository permissions → **Contents** | Read-only (lets the review look beyond the diff; without it the bot reviews the diff alone and says so) |
 | Repository permissions → **Issues** | Read-only (needed to subscribe to **Issue comment**) |
 | Repository permissions → **Metadata** | Read-only (automatic) |
 | Subscribe to events | ✅ **Pull request**, ✅ **Issue comment** |
@@ -145,12 +146,14 @@ All via environment variables (see [`.env.example`](.env.example) for the full l
 | `ALLOWED_ORGS` | `""` | Comma-separated org logins allowed to use this App. **Empty = every install is served** (and costs you model calls). Case-insensitive |
 | `PROMPT_FILE` | `prompt.md` | Review prompt file, relative to repo root |
 | `EXCLUDE_GLOBS` | lockfiles, `dist/**`, `node_modules/**`, … | Paths skipped in the diff |
-| `MAX_PATCH_CHARS` | `12000` | Per-file diff chars sent to the model |
-| `MAX_FILES` | `40` | Max files reviewed per PR |
+| `MAX_PATCH_CHARS` | `30000` | Per-file diff chars sent to the model |
+| `MAX_TOTAL_PATCH_CHARS` | `300000` | Diff chars sent to the model for the whole PR |
+| `MAX_FILES` | `100` | Max files reviewed per PR |
+| `MAX_TOOL_CALLS` | `40` | Max repository lookups per review |
+| `MAX_RULES_CHARS` | `20000` | Max chars read from `REVIEW.md` + `CLAUDE.md` |
 | `MAX_FINDINGS` | `30` | Max findings posted per review |
 | `REVIEW_COMMAND` | `/genai-review` | PR comment that re-triggers a review (bypasses the cap) |
 | `MAX_AUTO_REVIEWS` | `3` | Automatic reviews per PR before auto-review stops. Comment `REVIEW_COMMAND` to force more |
-| `RESOLVED_RECHECK_LIMIT` | `10` | Re-check only the N most recent prior findings (caps the resolved-check prompt size) |
 | `DEBOUNCE_SECONDS` | `45` | On push, wait this long and skip the review if a newer push arrived. `0` disables |
 | `SENTRY_DSN` | `""` | Optional. Error reporting; no-op when empty |
 
@@ -158,6 +161,12 @@ All via environment variables (see [`.env.example`](.env.example) for the full l
 
 Edit [`prompt.md`](prompt.md), commit, redeploy. If the file is missing, the
 built-in [`app/default_prompt.py`](app/default_prompt.py) is used.
+
+### Rules for one repository
+
+Add a `REVIEW.md` at the root of the reviewed repository. The bot also reads
+`CLAUDE.md`. Both come from the PR's **base branch**, so a PR can't change the
+rules it is reviewed with. Keep private business rules there, not in `prompt.md`.
 
 ---
 
@@ -193,9 +202,9 @@ nothing. Then install from
 
 ## Limitations
 
-- Reviews the **diff only** — no whole-repo context, no cross-file reasoning
-  beyond what's in the patch.
-- `MAX_FILES` / `MAX_PATCH_CHARS` cap large PRs; oversized diffs are truncated.
+- Reads and searches the repository, but never runs its code or its tests.
+- Very large PRs are cut at the limits above. The review lists what it did not
+  see whole.
 - Background review runs in-process after a `202`. Fine for a handful of repos;
   for high volume, move the job to a queue (Cloud Tasks / Pub-Sub) and have
   `/webhook` only enqueue.

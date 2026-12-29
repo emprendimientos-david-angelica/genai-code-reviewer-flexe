@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping out. This is a small codebase — five files in `app/` — keep
+Thanks for helping out. This is a small codebase — six files in `app/` — keep
 changes small and focused.
 
 ## Dev setup
